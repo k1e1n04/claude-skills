@@ -39,6 +39,11 @@ GAP_HEADING = 0.9
 GAP_BREAK = 1.2
 GAP_CHUNK = 0.12
 
+# --estimate 用の読み上げ速度（--rate 180 での 1 秒あたりの文字数）。実測から較正した目安値。
+CHARS_PER_SEC_CJK = 5.7
+CHARS_PER_SEC_OTHER = 16.5
+CJK_LANG_PREFIXES = ("ja", "zh", "ko")
+
 SPEAKER_RE = re.compile(r"^\[([AB])\]\s*(.*)$")
 
 
@@ -396,6 +401,16 @@ def append_wav(wav_path: Path, out: wave.Wave_write) -> int:
     return frames
 
 
+def estimate_seconds(jobs: list[Job], language: str, rate: int) -> float:
+    """合成せずに、台本の文字数と無音から再生時間を見積もる。"""
+    lang = normalize_language(language)
+    base = CHARS_PER_SEC_CJK if lang.startswith(CJK_LANG_PREFIXES) else CHARS_PER_SEC_OTHER
+    chars_per_sec = base * rate / DEFAULT_RATE
+    chars = sum(len(job.text) for job in jobs)
+    gaps = sum(job.gap_before for job in jobs)
+    return chars / chars_per_sec + gaps
+
+
 def format_duration(seconds: float) -> str:
     total = int(round(seconds))
     hours, remainder = divmod(total, 3600)
@@ -435,11 +450,16 @@ def main(argv: list[str] | None = None) -> int:
         description="台本 Markdown を Apple の音声合成で読み上げ、1 本の m4a ポッドキャストを作る。"
     )
     parser.add_argument("--script", required=True, type=Path, help="台本ファイル (.md)")
-    parser.add_argument("--out", required=True, type=Path, help="出力する音声ファイル (.m4a)")
+    parser.add_argument("--out", type=Path, help="出力する音声ファイル (.m4a)。--estimate 以外では必須")
     parser.add_argument("--language", default="ja-JP", help="声の言語 (既定: ja-JP)")
     parser.add_argument("--voice-a", help="話者 A の声（表示名か識別子）")
     parser.add_argument("--voice-b", help="話者 B の声（表示名か識別子）")
     parser.add_argument("--rate", type=int, default=DEFAULT_RATE, help=f"読み上げ速度（既定: {DEFAULT_RATE}）")
+    parser.add_argument(
+        "--estimate",
+        action="store_true",
+        help="合成せずに台本の文字数と見積もり再生時間だけを表示する",
+    )
     parser.add_argument("--keep-work", action="store_true", help="中間ファイルを作業ディレクトリに残す")
     parser.add_argument("--work-dir", type=Path, help="中間ファイルの出力先（指定すると削除しない）")
     args = parser.parse_args(argv)
@@ -447,11 +467,30 @@ def main(argv: list[str] | None = None) -> int:
     if not (80 <= args.rate <= 300):
         print("エラー: --rate は 80〜300 の範囲で指定してください。", file=sys.stderr)
         return 1
+    script_path = args.script.expanduser().resolve()
+
+    if args.estimate:
+        try:
+            groups = group_events(parse_script(script_path))
+            if not groups:
+                raise PodcastError("読み上げるセリフがありません。")
+            jobs = build_jobs(groups)
+        except PodcastError as exc:
+            print(f"エラー: {exc}", file=sys.stderr)
+            return 1
+        seconds = estimate_seconds(jobs, args.language, args.rate)
+        print(f"lines: {len(groups)}")
+        print(f"chars: {sum(len(job.text) for job in jobs)}")
+        print(f"estimated_seconds: {seconds:.0f}")
+        print(f"estimated_label: 約{format_duration(seconds)}")
+        return 0
+
+    if args.out is None:
+        print("エラー: --out を指定してください。", file=sys.stderr)
+        return 1
     if args.out.suffix.lower() != ".m4a":
         print("エラー: --out の拡張子は .m4a にしてください。", file=sys.stderr)
         return 1
-
-    script_path = args.script.expanduser().resolve()
     out_path = args.out.expanduser().resolve()
 
     temp_work: Path | None = None

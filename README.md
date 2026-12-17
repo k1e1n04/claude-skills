@@ -21,7 +21,7 @@
 | --- | --- |
 | `hello-skill` | 動作確認用のサンプル(実スキル追加後に削除予定) |
 | `ux-design-for-architects` | API・設定・拡張機能の UX を 6 原則で設計・レビューする |
-| `document-podcast` | PDF・画像・Word・PowerPoint・書籍などの資料を解説ポッドキャスト（m4a）に変換する（macOS） |
+| `document-podcast` | PDF・画像・Word・PowerPoint・書籍などの資料を、粒度・長さをヒアリングしてから解説ポッドキャスト（m4a）に変換する（macOS） |
 
 ## エージェント一覧
 
