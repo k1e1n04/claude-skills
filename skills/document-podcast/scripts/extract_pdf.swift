@@ -75,31 +75,73 @@ func parseArguments() -> Options {
     return opts
 }
 
-func ocrText(from page: PDFPage) -> String? {
-    let bounds = page.bounds(for: .mediaBox)
-    guard bounds.width > 0, bounds.height > 0 else { return nil }
+// 描画する画像の長辺の上限（px）。大きすぎると Vision が画像を読めず CRImageReaderError になる
+let maxImageSide: CGFloat = 4096
+// 失敗したときは解像度を下げて再試行する
+let ocrScales: [CGFloat] = [3.0, 2.0, 1.2]
 
-    // 小さい文字も認識できるよう 3 倍の解像度で描画する
-    let image = page.thumbnail(of: NSSize(width: bounds.width * 3.0, height: bounds.height * 3.0), for: .mediaBox)
-    var rect = CGRect(origin: .zero, size: image.size)
-    guard let cgImage = image.cgImage(forProposedRect: &rect, context: nil, hints: nil) else {
-        return nil
-    }
+/// CoreGraphics で直接グレースケール描画する。PDFKit の thumbnail はページ画像を
+/// キャッシュするため、数百ページの OCR でメモリが積み上がる。
+func renderPage(_ page: CGPDFPage, scale: CGFloat) -> CGImage? {
+    let box = page.getBoxRect(.mediaBox)
+    guard box.width > 0, box.height > 0 else { return nil }
+    // 90/270 度回転のページは縦横を入れ替える
+    let rotated = abs(page.rotationAngle) % 180 == 90
+    let pageSize = rotated ? CGSize(width: box.height, height: box.width) : box.size
+    let effectiveScale = min(scale, maxImageSide / max(pageSize.width, pageSize.height))
+    let width = Int((pageSize.width * effectiveScale).rounded())
+    let height = Int((pageSize.height * effectiveScale).rounded())
+    guard width > 0, height > 0,
+          let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+    else { return nil }
+    context.setFillColor(gray: 1, alpha: 1)
+    context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+    context.interpolationQuality = .high
+    context.scaleBy(x: effectiveScale, y: effectiveScale)
+    // getDrawingTransform は拡大しないので、等倍で回転・原点合わせだけさせて拡大は上で行う
+    context.concatenate(page.getDrawingTransform(.mediaBox, rect: CGRect(origin: .zero, size: pageSize), rotate: 0, preserveAspectRatio: true))
+    context.drawPDFPage(page)
+    return context.makeImage()
+}
 
+func recognize(_ cgImage: CGImage) throws -> [VNRecognizedTextObservation] {
     let request = VNRecognizeTextRequest()
     request.recognitionLevel = .accurate
     request.recognitionLanguages = ["ja-JP", "en-US"]
     request.usesLanguageCorrection = true
-
     let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
-    do {
-        try handler.perform([request])
-    } catch {
-        printError("OCR に失敗しました: \(error.localizedDescription)")
-        return nil
-    }
+    try handler.perform([request])
+    return request.results ?? []
+}
 
-    guard let observations = request.results, !observations.isEmpty else { return nil }
+/// OCR の結果。失敗時は最後のエラー内容を返す。
+enum OCRResult {
+    case text(String)
+    case empty
+    case failed(String)
+}
+
+func ocrText(from page: CGPDFPage) -> OCRResult {
+    var lastError = "ページを画像に変換できませんでした"
+    for scale in ocrScales {
+        // ページごとに画像を解放し、メモリが積み上がって途中から全ページ失敗するのを防ぐ
+        let result: OCRResult? = autoreleasepool {
+            guard let cgImage = renderPage(page, scale: scale) else { return nil }
+            do {
+                let observations = try recognize(cgImage)
+                return observations.isEmpty ? .empty : .text(joinObservations(observations))
+            } catch {
+                lastError = error.localizedDescription
+                return nil
+            }
+        }
+        if let result { return result }
+    }
+    return .failed(lastError)
+}
+
+func joinObservations(_ observations: [VNRecognizedTextObservation]) -> String {
     // 上から下、同じ高さなら左から右の順に並べる
     let sorted = observations.sorted { a, b in
         let ay = a.boundingBox.midY
@@ -108,8 +150,7 @@ func ocrText(from page: PDFPage) -> String? {
         return a.boundingBox.minX < b.boundingBox.minX
     }
     let lines = sorted.compactMap { $0.topCandidates(1).first?.string }
-    let text = lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
-    return text.isEmpty ? nil : text
+    return lines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
 }
 
 let opts = parseArguments()
@@ -162,15 +203,33 @@ if forceOCR {
 }
 
 var ocrPages = 0
+var failedPages: [Int] = []
 if !pagesToOCR.isEmpty {
+    guard let cgDocument = CGPDFDocument(inputURL as CFURL) else {
+        fail("OCR 用に PDF を開けませんでした: \(inputURL.path)")
+    }
     for index in pagesToOCR.sorted() {
         printNote("OCR: \(index + 1)/\(pageCount) ページ目を認識中...")
-        guard let page = document.page(at: index), let ocr = ocrText(from: page) else { continue }
-        if forceOCR || ocr.count > pageTexts[index].count {
-            pageTexts[index] = ocr
-            ocrPages += 1
+        guard let page = cgDocument.page(at: index + 1) else { continue } // CGPDFDocument は 1 始まり
+        switch ocrText(from: page) {
+        case .text(let ocr) where !ocr.isEmpty:
+            if forceOCR || ocr.count > pageTexts[index].count {
+                pageTexts[index] = ocr
+                ocrPages += 1
+            }
+        case .failed(let message):
+            failedPages.append(index + 1)
+            printError("\(index + 1) ページ目の OCR に失敗しました（解像度を下げて再試行済み）: \(message)")
+        default:
+            break
         }
     }
+}
+if !failedPages.isEmpty {
+    let list = failedPages.count > 20
+        ? failedPages.prefix(20).map(String.init).joined(separator: ", ") + " ほか"
+        : failedPages.map(String.init).joined(separator: ", ")
+    printError("OCR に失敗したページ: \(failedPages.count) ページ（\(list)）")
 }
 
 let totalChars = pageTexts.reduce(0) { $0 + $1.count }
