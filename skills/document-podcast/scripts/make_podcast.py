@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""台本 Markdown を macOS の音声合成 (say) で読み上げ、1 本の m4a にまとめる。
+"""台本 Markdown を音声合成で読み上げ、1 本の m4a にまとめる。
+
+エンジン:
+    qwen3 … Qwen3-TTS（MLX・Apple Silicon）。自然な対話音声。初回に約 3GB のモデルを取得する
+    say   … macOS の say（Siri プレミアム音声など）。速いが機械的
+    auto  … Apple Silicon で uv があれば qwen3、なければ say（既定）
 
 台本の形式:
     # 見出し        … 読み上げない章区切り（次のセリフの前に長めの無音）
@@ -7,7 +12,8 @@
     [B] セリフ      … 話者 B
     ---             … 場面転換（無音）
 
-標準ライブラリと macOS 標準の swift / say / afconvert だけを使う。
+このスクリプトは標準ライブラリと macOS 標準の swift / say / afconvert だけを使う。
+qwen3 は scripts/qwen3_tts/（uv でバージョン固定した別環境）をサブプロセスで呼ぶ。
 """
 
 from __future__ import annotations
@@ -15,6 +21,8 @@ from __future__ import annotations
 import argparse
 import array
 import json
+import os
+import platform
 import re
 import shutil
 import subprocess
@@ -25,11 +33,17 @@ from dataclasses import dataclass
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
+QWEN3_DIR = SCRIPT_DIR / "qwen3_tts"
+QWEN3_VOICES = SCRIPT_DIR.parent / "assets" / "voices" / "voices.json"
+QWEN3_VENV = Path.home() / "Library" / "Caches" / "document-podcast" / "qwen3-venv"
+ENGINES = ("auto", "qwen3", "say")
 
-SAMPLE_RATE = 22050
+SAY_SAMPLE_RATE = 22050
 CHANNELS = 1
 SAMPWIDTH = 2
 MAX_CHUNK_CHARS = 900
+# Qwen3-TTS は長い入力で崩れやすいので、文の切れ目で短く分ける
+MAX_CHUNK_CHARS_QWEN3 = 150
 DEFAULT_RATE = 180
 AAC_BITRATE = 64000
 
@@ -39,10 +53,25 @@ GAP_HEADING = 0.9
 GAP_BREAK = 1.2
 GAP_CHUNK = 0.12
 
-# --estimate 用の読み上げ速度（--rate 180 での 1 秒あたりの文字数）。実測から較正した目安値。
+# --estimate 用の読み上げ速度（1 秒あたりの文字数）。実測から較正した目安値。
+# say は --rate 180 での値。qwen3 は同じ台本で say より約 8% 速い。
 CHARS_PER_SEC_CJK = 5.7
 CHARS_PER_SEC_OTHER = 16.5
+QWEN3_SPEED_RATIO = 1.08
 CJK_LANG_PREFIXES = ("ja", "zh", "ko")
+
+QWEN3_LANGUAGES = {
+    "ja": "japanese",
+    "en": "english",
+    "zh": "chinese",
+    "ko": "korean",
+    "de": "german",
+    "fr": "french",
+    "ru": "russian",
+    "pt": "portuguese",
+    "es": "spanish",
+    "it": "italian",
+}
 
 SPEAKER_RE = re.compile(r"^\[([AB])\]\s*(.*)$")
 
@@ -153,7 +182,7 @@ def split_chunks(text: str, limit: int = MAX_CHUNK_CHARS) -> list[str]:
     return chunks
 
 
-def group_events(events: list[Event]) -> list[Group]:
+def group_events(events: list[Event], chunk_limit: int = MAX_CHUNK_CHARS) -> list[Group]:
     groups: list[Group] = []
     pending_pause = 0.0
     previous_speaker: str | None = None
@@ -166,7 +195,7 @@ def group_events(events: list[Event]) -> list[Group]:
             pending_pause = max(pending_pause, GAP_BREAK)
             continue
 
-        chunks = split_chunks(event.text)
+        chunks = split_chunks(event.text, chunk_limit)
         if not chunks:
             continue
         if not groups:
@@ -341,7 +370,7 @@ def synthesize_chunk(
         "-r",
         str(rate),
         "--file-format=WAVE",
-        f"--data-format=LEI16@{SAMPLE_RATE}",
+        f"--data-format=LEI16@{SAY_SAMPLE_RATE}",
         "-f",
         str(txt_path),
         "-o",
@@ -368,7 +397,7 @@ def synthesize_chunk(
     except wave.Error as exc:
         raise PodcastError(f"say の出力 WAV を読めませんでした（voice={voice_name!r}）: {exc}")
 
-    if channels != CHANNELS or sampwidth != SAMPWIDTH or framerate != SAMPLE_RATE:
+    if channels != CHANNELS or sampwidth != SAMPWIDTH or framerate != SAY_SAMPLE_RATE:
         raise PodcastError(
             f"想定外の音声形式です（voice={voice_name!r}）: "
             f"{channels}ch / {sampwidth * 8}bit / {framerate}Hz"
@@ -379,19 +408,104 @@ def synthesize_chunk(
         samples.byteswap()
     if not samples or max(abs(value) for value in samples) < 16:
         raise PodcastError(f"無音の音声が生成されました（voice={voice_name!r}）。別の声を試してください。")
-    return frames / SAMPLE_RATE
+    return frames / SAY_SAMPLE_RATE
 
 
-def write_silence(wav: wave.Wave_write, seconds: float) -> None:
+def qwen3_unavailable_reason() -> str | None:
+    """qwen3 が使えない理由。使えるなら None。"""
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        return "Qwen3-TTS は Apple Silicon の Mac でだけ動きます"
+    if shutil.which("uv") is None:
+        return "uv が見つかりません（brew install uv で入れられます）"
+    if not (QWEN3_DIR / "synth.py").exists() or not (QWEN3_DIR / "uv.lock").exists():
+        return f"Qwen3-TTS のスクリプトが見つかりません: {QWEN3_DIR}"
+    if not QWEN3_VOICES.exists():
+        return f"Qwen3-TTS の参照音声が見つかりません: {QWEN3_VOICES}"
+    return None
+
+
+def resolve_engine(spec: str) -> str:
+    reason = qwen3_unavailable_reason()
+    if spec == "qwen3":
+        if reason:
+            raise PodcastError(f"--engine qwen3 は使えません: {reason}。--engine say を使ってください。")
+        return "qwen3"
+    if spec == "say":
+        return "say"
+    if reason:
+        print(f"注意: {reason}。say で読み上げます。", file=sys.stderr)
+        return "say"
+    return "qwen3"
+
+
+def qwen3_language(language: str) -> str:
+    return QWEN3_LANGUAGES.get(normalize_language(language).split("-")[0], "auto")
+
+
+def synthesize_qwen3(jobs: list[Job], language: str, work: Path) -> tuple[list[Path], int]:
+    """Qwen3-TTS で全セリフを合成し、(WAV のリスト, サンプルレート) を返す。"""
+    jobs_path = work / "jobs.json"
+    jobs_path.write_text(
+        json.dumps([{"speaker": j.speaker, "text": j.text} for j in jobs], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    seg_dir = work / "qwen3"
+    env = dict(os.environ)
+    env["UV_PROJECT_ENVIRONMENT"] = str(QWEN3_VENV)
+    cmd = [
+        "uv",
+        "run",
+        "--project",
+        str(QWEN3_DIR),
+        "--frozen",
+        "--quiet",
+        "--python",
+        "3.12",
+        "python",
+        str(QWEN3_DIR / "synth.py"),
+        "--jobs",
+        str(jobs_path),
+        "--voices",
+        str(QWEN3_VOICES),
+        "--out-dir",
+        str(seg_dir),
+        "--language",
+        qwen3_language(language),
+    ]
+    try:
+        proc = subprocess.run(cmd, stdout=subprocess.PIPE, text=True, env=env)
+    except FileNotFoundError:
+        raise PodcastError("uv が見つかりません。--engine say を使ってください。")
+    if proc.returncode != 0:
+        raise PodcastError("Qwen3-TTS の合成に失敗しました（詳細は上の標準エラー出力）。")
+    try:
+        result = json.loads(proc.stdout.strip().splitlines()[-1])
+        sample_rate = int(result["sample_rate"])
+    except (IndexError, ValueError, KeyError, TypeError):
+        raise PodcastError(f"Qwen3-TTS の出力を読めませんでした: {proc.stdout.strip()[:200]!r}")
+    paths = [seg_dir / f"seg_{i:04d}.wav" for i in range(1, len(jobs) + 1)]
+    missing = [p.name for p in paths if not p.exists()]
+    if missing:
+        raise PodcastError(f"Qwen3-TTS の出力が足りません: {', '.join(missing[:5])}")
+    return paths, sample_rate
+
+
+def write_silence(wav: wave.Wave_write, seconds: float, sample_rate: int) -> None:
     if seconds <= 0:
         return
-    frame_count = int(round(SAMPLE_RATE * seconds))
+    frame_count = int(round(sample_rate * seconds))
     if frame_count > 0:
         wav.writeframes(b"\x00" * (frame_count * SAMPWIDTH * CHANNELS))
 
 
-def append_wav(wav_path: Path, out: wave.Wave_write) -> int:
+def append_wav(wav_path: Path, out: wave.Wave_write, sample_rate: int) -> int:
     with wave.open(str(wav_path), "rb") as source:
+        if (
+            source.getnchannels() != CHANNELS
+            or source.getsampwidth() != SAMPWIDTH
+            or source.getframerate() != sample_rate
+        ):
+            raise PodcastError(f"想定外の音声形式です: {wav_path.name}")
         frames = source.getnframes()
         while True:
             chunk = source.readframes(65536)
@@ -401,11 +515,14 @@ def append_wav(wav_path: Path, out: wave.Wave_write) -> int:
     return frames
 
 
-def estimate_seconds(jobs: list[Job], language: str, rate: int) -> float:
+def estimate_seconds(jobs: list[Job], language: str, rate: int, engine: str = "say") -> float:
     """合成せずに、台本の文字数と無音から再生時間を見積もる。"""
     lang = normalize_language(language)
     base = CHARS_PER_SEC_CJK if lang.startswith(CJK_LANG_PREFIXES) else CHARS_PER_SEC_OTHER
-    chars_per_sec = base * rate / DEFAULT_RATE
+    if engine == "qwen3":
+        chars_per_sec = base * QWEN3_SPEED_RATIO
+    else:
+        chars_per_sec = base * rate / DEFAULT_RATE
     chars = sum(len(job.text) for job in jobs)
     gaps = sum(job.gap_before for job in jobs)
     return chars / chars_per_sec + gaps
@@ -447,14 +564,20 @@ def encode_m4a(wav_path: Path, m4a_path: Path) -> None:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="台本 Markdown を Apple の音声合成で読み上げ、1 本の m4a ポッドキャストを作る。"
+        description="台本 Markdown を音声合成で読み上げ、1 本の m4a ポッドキャストを作る。"
     )
     parser.add_argument("--script", required=True, type=Path, help="台本ファイル (.md)")
     parser.add_argument("--out", type=Path, help="出力する音声ファイル (.m4a)。--estimate 以外では必須")
-    parser.add_argument("--language", default="ja-JP", help="声の言語 (既定: ja-JP)")
-    parser.add_argument("--voice-a", help="話者 A の声（表示名か識別子）")
-    parser.add_argument("--voice-b", help="話者 B の声（表示名か識別子）")
-    parser.add_argument("--rate", type=int, default=DEFAULT_RATE, help=f"読み上げ速度（既定: {DEFAULT_RATE}）")
+    parser.add_argument("--language", default="ja-JP", help="言語 (既定: ja-JP)")
+    parser.add_argument(
+        "--engine",
+        choices=ENGINES,
+        default="auto",
+        help="読み上げエンジン。auto は Apple Silicon で uv があれば qwen3、なければ say（既定: auto）",
+    )
+    parser.add_argument("--voice-a", help="say のみ: 話者 A の声（表示名か識別子）")
+    parser.add_argument("--voice-b", help="say のみ: 話者 B の声（表示名か識別子）")
+    parser.add_argument("--rate", type=int, help=f"say のみ: 読み上げ速度（既定: {DEFAULT_RATE}）")
     parser.add_argument(
         "--estimate",
         action="store_true",
@@ -464,21 +587,32 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--work-dir", type=Path, help="中間ファイルの出力先（指定すると削除しない）")
     args = parser.parse_args(argv)
 
-    if not (80 <= args.rate <= 300):
+    rate = args.rate if args.rate is not None else DEFAULT_RATE
+    if not (80 <= rate <= 300):
         print("エラー: --rate は 80〜300 の範囲で指定してください。", file=sys.stderr)
         return 1
     script_path = args.script.expanduser().resolve()
 
+    try:
+        engine = resolve_engine(args.engine)
+    except PodcastError as exc:
+        print(f"エラー: {exc}", file=sys.stderr)
+        return 1
+    if engine == "qwen3" and (args.rate is not None or args.voice_a or args.voice_b):
+        print("注意: --rate / --voice-a / --voice-b は say 専用のため、qwen3 では無視します。", file=sys.stderr)
+    chunk_limit = MAX_CHUNK_CHARS_QWEN3 if engine == "qwen3" else MAX_CHUNK_CHARS
+
     if args.estimate:
         try:
-            groups = group_events(parse_script(script_path))
+            groups = group_events(parse_script(script_path), chunk_limit)
             if not groups:
                 raise PodcastError("読み上げるセリフがありません。")
             jobs = build_jobs(groups)
         except PodcastError as exc:
             print(f"エラー: {exc}", file=sys.stderr)
             return 1
-        seconds = estimate_seconds(jobs, args.language, args.rate)
+        seconds = estimate_seconds(jobs, args.language, rate, engine)
+        print(f"engine: {engine}")
         print(f"lines: {len(groups)}")
         print(f"chars: {sum(len(job.text) for job in jobs)}")
         print(f"estimated_seconds: {seconds:.0f}")
@@ -494,21 +628,15 @@ def main(argv: list[str] | None = None) -> int:
     out_path = args.out.expanduser().resolve()
 
     temp_work: Path | None = None
+    keep_work = False
     try:
         events = parse_script(script_path)
-        groups = group_events(events)
+        groups = group_events(events, chunk_limit)
         if not groups:
             raise PodcastError("読み上げるセリフがありません。")
         jobs = build_jobs(groups)
-
-        print(f"台本: {len(groups)} セリフ / {sum(len(j.text) for j in jobs)} 文字", file=sys.stderr)
-        voices = list_voices()
-        voice_a, voice_b = select_voices(voices, args.language, args.voice_a, args.voice_b)
-        voice_a_name = _voice_str(voice_a, "name").strip()
-        voice_b_name = _voice_str(voice_b, "name").strip()
         print(
-            f"声: A={voice_a_name} ({_voice_str(voice_a, 'language')}), "
-            f"B={voice_b_name} ({_voice_str(voice_b, 'language')})",
+            f"台本: {len(groups)} セリフ / {sum(len(j.text) for j in jobs)} 文字 / エンジン: {engine}",
             file=sys.stderr,
         )
 
@@ -517,39 +645,53 @@ def main(argv: list[str] | None = None) -> int:
             work.mkdir(parents=True, exist_ok=True)
             keep_work = True
         else:
-            temp_work = Path(tempfile.mkdtemp(prefix="pdf-podcast-"))
+            temp_work = Path(tempfile.mkdtemp(prefix="document-podcast-"))
             work = temp_work
             keep_work = args.keep_work
 
-        merged_path = work / "merged.wav"
-        elapsed = 0.0
-        voice_by_speaker = {"A": (voice_a, voice_a_name), "B": (voice_b, voice_b_name)}
-        total_jobs = len(jobs)
-
-        with wave.open(str(merged_path), "wb") as merged:
-            merged.setnchannels(CHANNELS)
-            merged.setsampwidth(SAMPWIDTH)
-            merged.setframerate(SAMPLE_RATE)
-
+        if engine == "qwen3":
+            segment_paths, sample_rate = synthesize_qwen3(jobs, args.language, work)
+            voices_label = "A=Qwen3-TTS 男性（進行役）, B=Qwen3-TTS 女性（聞き手）"
+        else:
+            voices = list_voices()
+            voice_a, voice_b = select_voices(voices, args.language, args.voice_a, args.voice_b)
+            names = {
+                "A": _voice_str(voice_a, "name").strip(),
+                "B": _voice_str(voice_b, "name").strip(),
+            }
+            voices_label = (
+                f"A={names['A']} ({_voice_str(voice_a, 'language')}), "
+                f"B={names['B']} ({_voice_str(voice_b, 'language')})"
+            )
+            print(f"声: {voices_label}", file=sys.stderr)
+            sample_rate = SAY_SAMPLE_RATE
+            segment_paths = []
+            elapsed = 0.0
             for index, job in enumerate(jobs, 1):
-                voice, voice_name = voice_by_speaker[job.speaker]
-                sample_wav = work / f"seg_{index:04d}.wav"
-                sample_txt = work / f"seg_{index:04d}.txt"
-                write_silence(merged, job.gap_before)
-                duration = synthesize_chunk(job.text, voice_name, args.rate, sample_wav, sample_txt)
-                append_wav(sample_wav, merged)
+                seg_wav = work / f"seg_{index:04d}.wav"
+                seg_txt = work / f"seg_{index:04d}.txt"
+                duration = synthesize_chunk(job.text, names[job.speaker], rate, seg_wav, seg_txt)
+                seg_txt.unlink(missing_ok=True)
+                segment_paths.append(seg_wav)
                 elapsed += job.gap_before + duration
                 print(
-                    f"[{index}/{total_jobs}] {job.speaker} ({voice_name}) {duration:.1f}秒 (累計 {format_duration(elapsed)})",
+                    f"[{index}/{len(jobs)}] {job.speaker} ({names[job.speaker]}) {duration:.1f}秒 "
+                    f"(累計 {format_duration(elapsed)})",
                     file=sys.stderr,
                     flush=True,
                 )
-                sample_wav.unlink(missing_ok=True)
-                sample_txt.unlink(missing_ok=True)
 
+        merged_path = work / "merged.wav"
+        with wave.open(str(merged_path), "wb") as merged:
+            merged.setnchannels(CHANNELS)
+            merged.setsampwidth(SAMPWIDTH)
+            merged.setframerate(sample_rate)
+            for job, seg_wav in zip(jobs, segment_paths):
+                write_silence(merged, job.gap_before, sample_rate)
+                append_wav(seg_wav, merged, sample_rate)
             total_frames = merged.getnframes()
 
-        total_duration = total_frames / SAMPLE_RATE
+        total_duration = total_frames / sample_rate
         if total_duration <= 0:
             raise PodcastError("生成された音声の長さが 0 秒です。")
 
@@ -563,12 +705,10 @@ def main(argv: list[str] | None = None) -> int:
             speaker_counts[group.speaker] += 1
 
         print(f"output: {out_path}")
+        print(f"engine: {engine}")
         print(f"duration_seconds: {total_duration:.1f}")
         print(f"duration_label: {format_duration(total_duration)}")
-        print(
-            f"voices: A={voice_a_name} ({_voice_str(voice_a, 'language')}), "
-            f"B={voice_b_name} ({_voice_str(voice_b, 'language')})"
-        )
+        print(f"voices: {voices_label}")
         print(
             f"segments: {len(groups)} "
             f"(A: {speaker_counts['A']}, B: {speaker_counts['B']})"
